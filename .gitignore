@@ -1,0 +1,17 @@
+# ⚠️ 凭证文件，绝不提交 / Credential files — never commit
+auth.json
+session.json
+session*.json
+*.session
+*.token
+
+# OS / 编辑器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# 其他
+*.log
+node_modules/
+.claude/

@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex auth.json 生成器（纯本地离线版）</title>
+<!--
+  ============================================================================
+  纯本地、离线的 Codex auth.json 生成器
+  ----------------------------------------------------------------------------
+  原理（与 codexauth.moshushi.xyz 等价，但全部代码在本文件里、可断网运行）：
+    1. 你在浏览器登录 ChatGPT 后，打开 https://chatgpt.com/api/auth/session
+       会得到一段 session JSON，里面有真实的 accessToken。
+    2. 本工具从中抽取字段，并“伪造”一个 id_token（一个未签名的 JWT）。
+       —— 之所以能伪造，是因为 Codex 读 id_token 时【只解码、不验签】，
+          它只把里面的 chatgpt_account_id / plan_type 等字段读出来用。
+       —— 真正的身份验证发生在 access_token 上，由 OpenAI 服务器校验，
+          这张是真的，伪造不了，也不需要伪造。
+    3. 拼成 Codex 能识别的 auth.json，你下载后放到 ~/.codex/auth.json 即可。
+
+  隐私：本文件不发起任何网络请求（无 fetch / XHR / 图片信标 / WebSocket）。
+        你可以拔掉网线，或在浏览器“网络”面板里确认：粘贴和生成时不会有任何外发请求。
+  ============================================================================
+-->
+<style>
+  :root {
+    --bg: #0f1115; --card: #181b22; --card2: #1f232c; --line: #2b303b;
+    --text: #e6e9ef; --muted: #9aa3b2; --accent: #4f8cff; --accent2: #2f6ae0;
+    --ok: #34d399; --err: #f87171; --warn: #fbbf24; --code: #cbd5e1;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 880px; margin: 0 auto; padding: 28px 20px 60px; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  h1 { font-size: 22px; margin: 0; }
+  h1 span { color: var(--accent); }
+  .pill {
+    font-size: 12px; padding: 3px 10px; border-radius: 999px;
+    background: rgba(52,211,153,.12); color: var(--ok); border: 1px solid rgba(52,211,153,.35);
+  }
+  .sub { color: var(--muted); margin: 8px 0 22px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; margin-bottom: 16px; }
+  .card h2 { font-size: 15px; margin: 0 0 4px; }
+  .card .hint { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  textarea {
+    width: 100%; min-height: 150px; resize: vertical; padding: 12px;
+    background: var(--card2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 10px; font: 13px/1.5 ui-monospace, "Cascadia Code", Consolas, monospace;
+  }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+  button {
+    font: 14px system-ui, sans-serif; padding: 9px 16px; border-radius: 9px; cursor: pointer;
+    border: 1px solid var(--line); background: var(--card2); color: var(--text);
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent2); border-color: var(--accent2); color: #fff; }
+  button.primary:hover { background: var(--accent); }
+  .badge { font-size: 12px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .badge.ok { color: var(--ok); border-color: rgba(52,211,153,.4); }
+  .badge.err { color: var(--err); border-color: rgba(248,113,113,.4); }
+  .status { font-size: 13px; margin: 10px 0 0; min-height: 18px; }
+  .status.ok { color: var(--ok); } .status.err { color: var(--err); }
+  .grid { display: grid; grid-template-columns: 90px 1fr; gap: 6px 14px; font-size: 14px; }
+  .grid .k { color: var(--muted); }
+  .grid .v { word-break: break-all; }
+  .grid .v.mono { font-family: ui-monospace, Consolas, monospace; font-size: 13px; color: var(--code); }
+  pre {
+    background: #0b0d11; border: 1px solid var(--line); border-radius: 10px; padding: 14px;
+    overflow: auto; font: 13px/1.5 ui-monospace, Consolas, monospace; color: var(--code);
+    white-space: pre-wrap; word-break: break-all; margin: 0;
+  }
+  .warn { color: var(--warn); font-size: 13px; margin-top: 12px; }
+  .paths { display: grid; gap: 8px; margin-top: 10px; }
+  .paths .p { display: flex; gap: 12px; align-items: center; }
+  .paths .p b { width: 70px; color: var(--muted); font-weight: 500; font-size: 13px; }
+  .paths code { background: var(--card2); padding: 4px 8px; border-radius: 6px; font-size: 12px; color: var(--code); }
+  details { margin-top: 16px; }
+  summary { cursor: pointer; color: var(--accent); font-size: 14px; }
+  details .body { color: var(--muted); font-size: 13px; margin-top: 10px; }
+  details code { color: var(--code); }
+  footer { color: var(--muted); font-size: 12px; text-align: center; margin-top: 30px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Codex <span>auth.json</span> 生成器</h1>
+    <span class="pill">● 纯本地 · 可断网运行</span>
+  </header>
+  <p class="sub">把已登录的 ChatGPT session 转成 Codex 能用的 <code>auth.json</code>。所有处理都在你本机浏览器里完成，本文件不联网。</p>
+
+  <!-- 第一步：输入 -->
+  <div class="card">
+    <h2>① 粘贴 ChatGPT session JSON</h2>
+    <p class="hint">
+      登录 ChatGPT 后，新标签页打开
+      <a href="https://chatgpt.com/api/auth/session" target="_blank" rel="noopener">chatgpt.com/api/auth/session</a>
+      ，把整段 JSON 复制过来粘贴到下面（联网拿这段，之后就可以断网生成）。
+    </p>
+    <textarea id="input" spellcheck="false" autocomplete="off" placeholder='在此粘贴 session JSON，例如：{"user":{...},"accessToken":"eyJ...","expires":"..."}'></textarea>
+    <div class="row">
+      <button id="paste">从剪贴板粘贴</button>
+      <button id="clear">清空</button>
+      <span id="badge" class="badge">等待输入</span>
+      <span id="inStatus" class="status"></span>
+    </div>
+  </div>
+
+  <!-- 第二步：识别到的账户 -->
+  <div class="card hidden" id="detailsCard">
+    <h2>② 识别到的账户</h2>
+    <div class="grid">
+      <span class="k">名称</span><span class="v" id="vName">—</span>
+      <span class="k">邮箱</span><span class="v" id="vEmail">—</span>
+      <span class="k">套餐</span><span class="v" id="vPlan">—</span>
+      <span class="k">账号 ID</span><span class="v mono" id="vAccount">—</span>
+    </div>
+  </div>
+
+  <!-- 第三步：输出 -->
+  <div class="card">
+    <h2>③ 生成的 auth.json</h2>
+    <p class="hint">下面的内容就是最终文件。点“另存为”会优先弹出保存对话框，方便你直接存到 .codex 目录。</p>
+    <pre id="output">等待生成…</pre>
+    <div class="row">
+      <button id="copy" class="primary">复制</button>
+      <button id="download" class="primary">另存为 auth.json</button>
+      <span id="outStatus" class="status"></span>
+    </div>
+    <p class="warn">⚠ auth.json 等同于你账号的密码，请妥善保管，不要发给任何人、不要粘进聊天/工单。</p>
+  </div>
+
+  <!-- 放置位置 -->
+  <div class="card">
+    <h2>④ 放到哪里</h2>
+    <p class="hint">把文件命名为 <code>auth.json</code>，放进对应系统的 Codex 配置目录：</p>
+    <div class="paths">
+      <div class="p"><b>Windows</b><code>%USERPROFILE%\.codex\auth.json</code></div>
+      <div class="p"><b>macOS</b><code>~/.codex/auth.json</code></div>
+      <div class="p"><b>Linux</b><code>~/.codex/auth.json</code></div>
+    </div>
+    <details>
+      <summary>Windows 一键放置（可选）：复制下面命令到 PowerShell 运行</summary>
+      <div class="body">
+        先“另存为”到下载目录，再运行（会自动建目录并覆盖旧文件）：
+        <pre>$d="$env:USERPROFILE\.codex"; New-Item -ItemType Directory -Force $d | Out-Null; Move-Item -Force "$env:USERPROFILE\Downloads\auth.json" "$d\auth.json"; Write-Host "已放置到 $d\auth.json"</pre>
+      </div>
+    </details>
+  </div>
+
+  <details>
+    <summary>它到底做了什么？（原理）</summary>
+    <div class="body">
+      <p>三件事：</p>
+      <p>1）从 session 里取出 <b>真实的 access_token</b> —— 这是真正的凭证，OpenAI 服务器会验证它，伪造不了。</p>
+      <p>2）<b>伪造一个 id_token</b> —— 一个 <code>alg:"none"</code>、签名段写死为 <code>"synthetic"</code> 的未签名 JWT。Codex 读 id_token 时<b>只 base64 解码 payload、不验签</b>，只为读出 <code>chatgpt_account_id</code> / <code>chatgpt_plan_type</code> 等字段。所以手工拼一个就行。</p>
+      <p>3）拼成 <code>{ auth_mode, OPENAI_API_KEY, tokens:{ id_token, access_token, refresh_token, account_id }, last_refresh }</code> 这个 Codex 认得的结构。</p>
+      <p>可迁移的判断：<b>凡是“客户端只解码、不由服务器验签”的 token，其内容都可伪造</b>，信任一定存放在别处（这里是 access_token）。</p>
+      <p>注意：access_token 会过期（看 session 的 <code>expires</code>），且这里没有可用的 refresh_token 时无法自动续期，过期后需重新生成一次。</p>
+    </div>
+  </details>
+
+  <footer>纯本地工具 · 无网络请求 · 代码全部在本文件内，可自行查看</footer>
+</div>
+
+<script>
+"use strict";
+
+/* ---------- 工具函数 ---------- */
+
+// 从多个候选里取第一个非空字符串（等价于原站的 firstNonEmpty）
+function firstNonEmpty(...vals) {
+  for (const v of vals) if (typeof v === "string" && v.trim()) return v.trim();
+  return "";
+}
+
+// UI 显示用：空值显示成“—”，但绝不写进 JSON（修复原版把“未返回”写进文件的坑）
+function show(v) { return (typeof v === "string" && v.trim()) ? v.trim() : "—"; }
+
+// 把任意值规整成“秒级” epoch（毫秒会自动 /1000）
+function epochSeconds(value) {
+  if (value === undefined || value === null || value === "") return 0;
+  const n = Number(value);
+  if (Number.isFinite(n)) return Math.trunc(n > 1e11 ? n / 1000 : n);
+  const p = Date.parse(String(value));
+  return Number.isFinite(p) ? Math.trunc(p / 1000) : 0;
+}
+
+// base64url(JSON)，正确处理 UTF-8（邮箱/名字可能含非 ASCII）
+function b64urlJson(obj) {
+  const bytes = new TextEncoder().encode(JSON.stringify(obj));
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+/* ---------- 字段提取（覆盖各种命名习惯） ---------- */
+
+function getAccountId(s) {
+  return firstNonEmpty(s?.account?.id, s?.account_id, s?.accountId,
+                       s?.user?.id, s?.user_id, s?.userId);
+}
+function getAccessToken(s) {
+  return firstNonEmpty(s?.accessToken, s?.access_token,
+                       s?.tokens?.accessToken, s?.tokens?.access_token);
+}
+function getRefreshToken(s) { // 原版没提取，这里补上：有就用，能让凭证可续期
+  return firstNonEmpty(s?.refreshToken, s?.refresh_token,
+                       s?.tokens?.refreshToken, s?.tokens?.refresh_token,
+                       s?.credentials?.refresh_token);
+}
+function getIdToken(s) {
+  return firstNonEmpty(s?.idToken, s?.id_token, s?.tokens?.idToken, s?.tokens?.id_token,
+                       s?.token?.idToken, s?.token?.id_token, s?.credentials?.id_token);
+}
+function getUserId(s) {
+  return firstNonEmpty(s?.user?.id, s?.user_id, s?.userId, s?.chatgptUserId,
+                       s?.providerSpecificData?.chatgptUserId,
+                       s?.providerSpecificData?.chatgpt_user_id);
+}
+function getPlanType(s) {
+  return firstNonEmpty(s?.account?.planType, s?.account?.plan_type, s?.planType, s?.plan_type,
+                       s?.providerSpecificData?.chatgptPlanType,
+                       s?.providerSpecificData?.chatgpt_plan_type, s?.credentials?.plan_type);
+}
+function getExpiresAt(s) {
+  return firstNonEmpty(s?.expires, s?.expiresAt, s?.expired, s?.expires_at);
+}
+
+function extractProfile(session) {
+  if (!session || typeof session !== "object" || Array.isArray(session)) return null;
+  const user = (session.user && typeof session.user === "object") ? session.user : {};
+  return {
+    name: typeof user.name === "string" ? user.name : "",
+    email: typeof user.email === "string" ? user.email : "",
+    accountId: getAccountId(session),
+    accessToken: getAccessToken(session),
+    refreshToken: getRefreshToken(session),
+    idToken: getIdToken(session),
+    userId: getUserId(session),
+    planType: getPlanType(session),
+    expiresAt: getExpiresAt(session),
+  };
+}
+
+/* ---------- 伪造 id_token（核心机关） ---------- */
+
+function buildSyntheticIdToken(p) {
+  if (!p.accountId) return ""; // 没有账号 ID 就造不出有意义的 token
+  const now = Math.trunc(Date.now() / 1000);
+  const exp = epochSeconds(p.expiresAt) || now + 90 * 24 * 3600;
+  const auth = { chatgpt_account_id: p.accountId };
+  if (p.planType) auth.chatgpt_plan_type = p.planType;
+  if (p.userId) { auth.chatgpt_user_id = p.userId; auth.user_id = p.userId; }
+  const payload = { iat: now, exp, "https://api.openai.com/auth": auth };
+  if (p.email) payload.email = p.email;
+  // header.payload.signature —— 签名段是死字符串，因为 Codex 不验签
+  return b64urlJson({ alg: "none", typ: "JWT", cpa_synthetic: true }) + "." + b64urlJson(payload) + ".synthetic";
+}
+
+function buildAuthJson(p) {
+  const idToken = firstNonEmpty(p.idToken, buildSyntheticIdToken(p));
+  const obj = {
+    auth_mode: "chatgpt",
+    OPENAI_API_KEY: null,
+    tokens: {
+      id_token: idToken,                 // 真实值或伪造值；为空就是空字符串（不写占位符）
+      access_token: p.accessToken,
+      refresh_token: p.refreshToken,     // 通常为空
+      account_id: p.accountId,
+    },
+    last_refresh: new Date().toISOString(),
+  };
+  return JSON.stringify(obj, null, 2);
+}
+
+/* ---------- 界面逻辑 ---------- */
+
+const $ = (id) => document.getElementById(id);
+let currentJson = "";
+let timer = 0;
+
+function setBadge(text, cls = "") { $("badge").className = "badge " + cls; $("badge").textContent = text; }
+function setIn(text, cls = "") { $("inStatus").className = "status " + cls; $("inStatus").textContent = text; }
+function setOut(text, cls = "") { $("outStatus").className = "status " + cls; $("outStatus").textContent = text; }
+
+function parse() {
+  const raw = $("input").value.trim();
+  setOut("");
+  if (!raw) {
+    currentJson = ""; $("output").textContent = "等待生成…";
+    $("detailsCard").classList.add("hidden");
+    setBadge("等待输入"); setIn(""); return;
+  }
+  let session;
+  try { session = JSON.parse(raw); }
+  catch (e) { currentJson = ""; setBadge("JSON 无效", "err"); setIn(e.message || "无法解析 JSON", "err"); return; }
+
+  const p = extractProfile(session);
+  if (!p) { currentJson = ""; setBadge("格式不支持", "err"); setIn("没有识别到可用的 session 对象。", "err"); return; }
+
+  currentJson = buildAuthJson(p);
+  $("output").textContent = currentJson;
+
+  // 账户信息卡
+  $("detailsCard").classList.remove("hidden");
+  $("vName").textContent = show(p.name);
+  $("vEmail").textContent = show(p.email);
+  $("vPlan").textContent = show(p.planType);
+  $("vAccount").textContent = show(p.accountId);
+
+  // 关键校验：缺 account_id 或 access_token 会导致文件不可用，明确警告（修复原版静默产废文件的问题）
+  const missing = [];
+  if (!p.accessToken) missing.push("access_token");
+  if (!p.accountId) missing.push("account_id");
+  if (missing.length) {
+    setBadge("缺少关键字段", "err");
+    setIn("已生成，但缺少 " + missing.join("、") + "，该文件很可能无法登录。请确认 session JSON 完整。", "err");
+  } else {
+    setBadge("已生成", "ok");
+    setIn("已在本地生成 auth.json。", "ok");
+  }
+}
+
+function schedule() { clearTimeout(timer); timer = setTimeout(parse, 200); }
+
+async function pasteClip() {
+  try { $("input").value = await navigator.clipboard.readText(); parse(); }
+  catch { setIn("浏览器不允许读剪贴板，请手动 Ctrl+V 粘贴。", "err"); }
+}
+
+async function copyOut() {
+  if (!currentJson) { setOut("还没有可复制的内容。", "err"); return; }
+  try { await navigator.clipboard.writeText(currentJson); setOut("已复制。", "ok"); }
+  catch { setOut("复制失败，请手动选中输出内容复制。", "err"); }
+}
+
+async function downloadOut() {
+  if (!currentJson) { setOut("还没有可保存的内容。", "err"); return; }
+  // 优先用保存对话框（可直接命名 auth.json、定位到 .codex 目录），不支持则回退到普通下载
+  if (window.showSaveFilePicker) {
+    try {
+      const handle = await window.showSaveFilePicker({
+        suggestedName: "auth.json",
+        types: [{ description: "JSON", accept: { "application/json": [".json"] } }],
+      });
+      const w = await handle.createWritable();
+      await w.write(currentJson); await w.close();
+      setOut("已保存。", "ok"); return;
+    } catch (e) {
+      if (e && e.name === "AbortError") { setOut("已取消保存。"); return; }
+      // 其他错误（如 file:// 下不支持）走下面的回退
+    }
+  }
+  const blob = new Blob([currentJson], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = "auth.json"; a.click();
+  URL.revokeObjectURL(url);
+  setOut("已下载到默认下载目录（文件名 auth.json）。", "ok");
+}
+
+function clearAll() { $("input").value = ""; parse(); $("input").focus(); }
+
+$("input").addEventListener("input", schedule);
+$("paste").addEventListener("click", pasteClip);
+$("clear").addEventListener("click", clearAll);
+$("copy").addEventListener("click", copyOut);
+$("download").addEventListener("click", downloadOut);
+parse();
+</script>
+</body>
+</html>
